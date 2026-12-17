@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import websockets  # noqa: E402
 
+from cryptopulse.dlq import make_envelope  # noqa: E402
 from cryptopulse.parsers import ParseError, parse_message  # noqa: E402
 from cryptopulse.publisher import Publisher  # noqa: E402
 from cryptopulse.routing import SYMBOL_PARTITIONS, UnknownSymbol  # noqa: E402
@@ -25,26 +26,51 @@ BASE_URL = "wss://stream.binance.com:9443/stream"
 log = logging.getLogger("run_producer")
 
 
+BAD_FRAMES = [
+    "this is not json",                                                         # parse: invalid JSON
+    '{"stream":"btcusdt@trade","data":{"e":"trade","E":1,"s":"BTCUSDT","t":1,'
+    '"p":"-5","q":"1","T":1,"m":true}}',                                        # parse: negative price
+    '{"stream":"dogeusdt@trade","data":{"e":"trade","E":1,"s":"DOGEUSDT","t":1,'
+    '"p":"1","q":"1","T":1,"m":true}}',                                         # route: unknown symbol
+]
+
+
+def handle_frame(raw, pub: Publisher, rejected: Counter) -> None:
+    """Parse + publish one frame. Anything we cannot handle goes to the DLQ (one attempt)."""
+    try:
+        pub.publish(parse_message(raw))
+    except ParseError as exc:
+        stage, reason = "parse", exc.reason
+    except UnknownSymbol as exc:
+        stage, reason = "route", str(exc)
+    else:
+        return
+    rejected[stage] += 1
+    log.warning("rejected (%s): %s", stage, reason)
+    pub.send_to_dlq(make_envelope(stage, "ParseError" if stage == "parse" else "UnknownSymbol",
+                                  reason, raw))
+
+
 def build_url() -> str:
     streams = [f"{s}@trade" for s in SYMBOLS] + [f"{s}@miniTicker" for s in SYMBOLS]
     return f"{BASE_URL}?streams={'/'.join(streams)}"
 
 
-async def stream_to_kafka(url: str, seconds: int, pub: Publisher, rejected: Counter):
+async def stream_to_kafka(url: str, seconds: int, pub: Publisher, rejected: Counter, inject_bad: bool):
     deadline = time.monotonic() + seconds
     next_report = time.monotonic() + 10
     async with websockets.connect(url) as ws:
         log.info("connected, producing for %ss", seconds)
+        if inject_bad:
+            log.info("injecting %d deliberately bad frames", len(BAD_FRAMES))
+            for frame in BAD_FRAMES:
+                handle_frame(frame, pub, rejected)
         while (remaining := deadline - time.monotonic()) > 0:
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
             except asyncio.TimeoutError:
                 break
-            try:
-                pub.publish(parse_message(raw))
-            except (ParseError, UnknownSymbol) as exc:
-                rejected[type(exc).__name__] += 1
-                log.warning("rejected message: %s", getattr(exc, "reason", exc))
+            handle_frame(raw, pub, rejected)
             if time.monotonic() >= next_report:
                 next_report += 10
                 log.info("queued=%s delivered=%s failed=%s rejected=%s",
@@ -56,12 +82,14 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=int, default=45)
     ap.add_argument("--url", default=None)
+    ap.add_argument("--inject-bad", action="store_true",
+                    help="send 3 deliberately malformed frames to test the DLQ")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     pub, rejected = Publisher(), Counter()
     try:
-        asyncio.run(stream_to_kafka(args.url or build_url(), args.seconds, pub, rejected))
+        asyncio.run(stream_to_kafka(args.url or build_url(), args.seconds, pub, rejected, args.inject_bad))
     except Exception as exc:
         log.error("stream stopped: %s: %s", type(exc).__name__, exc)
     unflushed = pub.flush(15)
@@ -76,6 +104,7 @@ def main() -> int:
     print(f"Failed         : {pub.failed}")
     print(f"Unflushed      : {unflushed}")
     print(f"Rejected       : {sum(rejected.values())} {dict(rejected)}")
+    print(f"DLQ records    : {pub.dlq_sent} sent, {pub.dlq_failed} failed")
 
     routing_ok = all(parts == {SYMBOL_PARTITIONS[sym]}
                      for (_, sym), parts in pub.partitions.items())
@@ -83,7 +112,8 @@ def main() -> int:
     all_symbols = {s for _, s in pub.queued} == {s.upper() for s in SYMBOLS}
     print(f"Partition routing matches map: {routing_ok}")
     ok = (routing_ok and all_symbols and len(topics_seen) == 2 and pub.failed == 0
-          and unflushed == 0 and sum(pub.delivered.values()) == sum(pub.queued.values()))
+          and unflushed == 0 and sum(pub.delivered.values()) == sum(pub.queued.values())
+          and pub.dlq_failed == 0 and pub.dlq_sent == sum(rejected.values()))
     print("RESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

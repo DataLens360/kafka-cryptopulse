@@ -43,12 +43,12 @@ class FakeProducer:
     def __init__(self, fail=False, full_once=False):
         self.calls, self.fail, self.full_once = [], fail, full_once
 
-    def produce(self, topic, value, key, partition, timestamp, on_delivery):
+    def produce(self, topic, value, on_delivery, key=None, partition=None, timestamp=0):
         if self.full_once:
             self.full_once = False
             raise BufferError
         self.calls.append((topic, key, partition, timestamp, value))
-        m = type("M", (), {"topic": lambda s: topic, "key": lambda s: key,
+        m = type("M", (), {"topic": lambda s: topic, "key": lambda s: key, "value": lambda s: value,
                            "partition": lambda s: partition})()
         on_delivery("boom" if self.fail else None, m)
 
@@ -79,3 +79,14 @@ def test_buffer_full_is_retried():
     pub = Publisher(FakeProducer(full_once=True))
     pub.publish(ev("btcusdt@trade", TRADE))
     assert pub.queued[(TRADES_TOPIC, "BTCUSDT")] == 1
+
+
+def test_delivery_failure_goes_to_dlq_once_without_looping():
+    fp = FakeProducer(fail=True)   # every delivery fails, including the DLQ record itself
+    pub = Publisher(fp)
+    pub.publish(ev("btcusdt@trade", TRADE))
+    dlq_calls = [c for c in fp.calls if c[0] == "crypto.dlq"]
+    assert len(dlq_calls) == 1                 # exactly one attempt, no recursion
+    assert pub.dlq_sent == 1 and pub.dlq_failed == 1 and pub.failed == 1
+    env = json.loads(dlq_calls[0][4])
+    assert env["stage"] == "delivery" and "BTCUSDT" in env["original_payload"]
