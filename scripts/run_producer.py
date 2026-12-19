@@ -2,7 +2,8 @@
 
 Reads the combined Binance stream, validates each frame, and publishes it to
 crypto.raw.trades / crypto.raw.tickers keyed by symbol on an explicit partition.
-No reconnect logic yet (that is a later ticket): if the connection drops, we stop and report.
+If the connection drops it reconnects with exponential backoff (CRYPTO-21). --seconds 0 runs until
+Ctrl+C, which stops cleanly: queued messages are flushed before exit.
 """
 import argparse
 import asyncio
@@ -14,8 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import websockets  # noqa: E402
-
+from cryptopulse.binance_ws import StreamStats, build_url as _build_url, frames  # noqa: E402
 from cryptopulse.dlq import make_envelope  # noqa: E402
 from cryptopulse.parsers import ParseError, parse_message  # noqa: E402
 from cryptopulse.publisher import Publisher  # noqa: E402
@@ -52,44 +52,50 @@ def handle_frame(raw, pub: Publisher, rejected: Counter) -> None:
 
 
 def build_url() -> str:
-    streams = [f"{s}@trade" for s in SYMBOLS] + [f"{s}@miniTicker" for s in SYMBOLS]
-    return f"{BASE_URL}?streams={'/'.join(streams)}"
+    return _build_url([x.upper() for x in SYMBOLS])
 
 
-async def stream_to_kafka(url: str, seconds: int, pub: Publisher, rejected: Counter, inject_bad: bool):
-    deadline = time.monotonic() + seconds
+async def stream_to_kafka(url: str, seconds: int, pub: Publisher, rejected: Counter, inject_bad: bool,
+                          stats: StreamStats):
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    try:
+        import signal
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop.set)
+    except (NotImplementedError, AttributeError, RuntimeError):
+        pass                                    # Windows: KeyboardInterrupt is handled in main()
+    if seconds:
+        loop.call_later(seconds, stop.set)
     next_report = time.monotonic() + 10
-    async with websockets.connect(url) as ws:
-        log.info("connected, producing for %ss", seconds)
-        if inject_bad:
-            log.info("injecting %d deliberately bad frames", len(BAD_FRAMES))
-            for frame in BAD_FRAMES:
-                handle_frame(frame, pub, rejected)
-        while (remaining := deadline - time.monotonic()) > 0:
-            try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
-            except asyncio.TimeoutError:
-                break
-            handle_frame(raw, pub, rejected)
-            if time.monotonic() >= next_report:
-                next_report += 10
-                log.info("queued=%s delivered=%s failed=%s rejected=%s",
-                         sum(pub.queued.values()), sum(pub.delivered.values()),
-                         pub.failed, sum(rejected.values()))
+    if inject_bad:
+        log.info("injecting %d deliberately bad frames", len(BAD_FRAMES))
+        for frame in BAD_FRAMES:
+            handle_frame(frame, pub, rejected)
+    async for raw in frames(url, stop, stats):
+        handle_frame(raw, pub, rejected)
+        if time.monotonic() >= next_report:
+            next_report += 10
+            log.info("queued=%s delivered=%s failed=%s rejected=%s reconnects=%d",
+                     sum(pub.queued.values()), sum(pub.delivered.values()),
+                     pub.failed, sum(rejected.values()), max(0, stats.connects - 1))
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--seconds", type=int, default=45)
+    ap.add_argument("--seconds", type=int, default=45, help="0 = run until Ctrl+C")
     ap.add_argument("--url", default=None)
     ap.add_argument("--inject-bad", action="store_true",
                     help="send 3 deliberately malformed frames to test the DLQ")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-    pub, rejected = Publisher(), Counter()
+    pub, rejected, stats = Publisher(), Counter(), StreamStats()
     try:
-        asyncio.run(stream_to_kafka(args.url or build_url(), args.seconds, pub, rejected, args.inject_bad))
+        asyncio.run(stream_to_kafka(args.url or build_url(), args.seconds, pub, rejected,
+                                    args.inject_bad, stats))
+    except KeyboardInterrupt:
+        log.info("Ctrl+C: stopping")
     except Exception as exc:
         log.error("stream stopped: %s: %s", type(exc).__name__, exc)
     unflushed = pub.flush(15)
@@ -105,6 +111,7 @@ def main() -> int:
     print(f"Unflushed      : {unflushed}")
     print(f"Rejected       : {sum(rejected.values())} {dict(rejected)}")
     print(f"DLQ records    : {pub.dlq_sent} sent, {pub.dlq_failed} failed")
+    print(f"Connections    : {stats.connects} (reconnects: {max(0, stats.connects - 1)})")
 
     routing_ok = all(parts == {SYMBOL_PARTITIONS[sym]}
                      for (_, sym), parts in pub.partitions.items())

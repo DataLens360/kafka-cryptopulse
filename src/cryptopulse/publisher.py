@@ -78,6 +78,22 @@ class Publisher:
         self.queued[(topic, event.symbol)] += 1
         self.producer.poll(0)            # serve delivery callbacks
 
+    def publish_record(self, topic: str, key: bytes, value: bytes, partition=None, timestamp=0) -> None:
+        """Publish an already-serialised record (metrics, alerts). Same durability as publish()."""
+        kwargs = {"value": value, "key": key, "on_delivery": self._on_delivery}
+        if partition is not None:
+            kwargs["partition"] = partition
+        if timestamp:
+            kwargs["timestamp"] = timestamp
+        while True:
+            try:
+                self.producer.produce(topic, **kwargs)
+                break
+            except BufferError:
+                self.producer.poll(0.5)
+        self.queued[(topic, key.decode() if key else "?")] += 1
+        self.producer.poll(0)
+
     def flush(self, timeout: float = 15.0) -> int:
         """Wait for outstanding messages. Returns how many were NOT delivered."""
         return self.producer.flush(timeout)
