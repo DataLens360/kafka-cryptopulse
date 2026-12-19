@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CryptoPulse Stream</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <h1>CryptoPulse <span>Stream</span></h1>
+  <div class="status" id="status" role="status" aria-live="polite"><i class="dot"></i><b id="status-text">connecting…</b></div>
+</header>
+
+<main>
+  <section id="cards" class="cards" aria-label="Market overview"></section>
+
+  <section class="panel wide" aria-label="Price candles">
+    <div class="panel-head">
+      <h2 id="candle-title">BTCUSDT · 1-minute candles</h2>
+      <span class="hint" id="candle-hint"></span>
+    </div>
+    <canvas id="candles" height="340" aria-label="Candlestick and volume chart"></canvas>
+    <details class="table-view"><summary>Show as table</summary><div id="candle-table"></div></details>
+  </section>
+
+  <section class="panel wide" aria-label="Window metrics">
+    <div class="panel-head">
+      <h2 id="metric-title">VWAP and volatility</h2>
+      <label class="ctl">Window
+        <select id="window"><option value="10">10 s</option><option value="60">1 min</option><option value="300">5 min</option></select>
+      </label>
+    </div>
+    <div class="two">
+      <div><div class="sub">VWAP (volume-weighted average price)</div><canvas id="vwap" height="180"></canvas></div>
+      <div><div class="sub">Volatility (% std-dev of trade-to-trade returns)</div><canvas id="vol" height="180"></canvas></div>
+    </div>
+    <details class="table-view"><summary>Show as table</summary><div id="metric-table"></div></details>
+  </section>
+
+  <section class="panel" aria-label="Alerts">
+    <div class="panel-head"><h2>Alerts</h2>
+      <label class="ctl">Severity
+        <select id="sev"><option value="">all</option><option>high</option><option>medium</option><option>low</option></select>
+      </label></div>
+    <ul id="alerts" class="alerts"></ul>
+  </section>
+
+  <section class="panel" aria-label="Recent trades">
+    <div class="panel-head"><h2>Recent trades</h2>
+      <label class="ctl">Symbol
+        <select id="trade-sym"><option value="">all</option></select>
+      </label></div>
+    <div class="scroll"><table class="trades"><thead><tr><th>Time</th><th>Symbol</th><th class="num">Price</th><th class="num">Qty</th><th>Side</th></tr></thead><tbody id="trades"></tbody></table></div>
+  </section>
+
+  <section class="panel wide" aria-label="Pipeline health">
+    <div class="panel-head"><h2>Pipeline health</h2><span class="hint" id="pipe-hint"></span></div>
+    <div id="pipeline" class="pipe"></div>
+  </section>
+</main>
+<div id="tip" class="tip" hidden></div>
+<script src="/static/charts.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
