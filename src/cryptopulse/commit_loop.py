@@ -39,3 +39,53 @@ def process_then_commit(consumer, handler, stop_after=None, idle_timeout: float 
         consumer.commit(message=msg, asynchronous=False)   # commits msg.offset() + 1
         committed += 1
     return committed
+
+
+def run_batch_loop(consumer, on_batch, *, max_records: int = 500, max_wait: float = 1.0,
+                   stop=None, idle_timeout=None, commit_offsets=None) -> int:
+    """Batch version of process-then-commit (CRYPTO-42).
+
+    on_batch(messages) does the real work (DB write + DB commit, or Kafka publish + flush).
+    ONLY after it returns do we commit to Kafka. If it raises, nothing is committed and the
+    exception propagates, so the batch is delivered again after a restart (at-least-once).
+
+    on_batch may return a dict {(topic, partition): offset} of "safe" offsets to commit instead
+    of the default (last message offset + 1 per partition). The metrics processor uses this so
+    open windows are replayed after a crash.
+    stop: object with is_set() (threading.Event) for graceful shutdown.
+    Returns the number of messages handled.
+    """
+    from confluent_kafka import TopicPartition
+
+    handled = 0
+    last_message = time.monotonic()
+    while stop is None or not stop.is_set():
+        msgs = consumer.consume(max_records, max_wait)
+        good = []
+        for m in msgs:
+            if m.error():
+                if m.error().code() == KafkaError._PARTITION_EOF:
+                    continue
+                raise KafkaException(m.error())
+            good.append(m)
+        if not good:
+            if idle_timeout is not None and time.monotonic() - last_message > idle_timeout:
+                break
+            on_idle = getattr(on_batch, "on_idle", None)
+            if on_idle:
+                on_idle()
+            continue
+        last_message = time.monotonic()
+        safe = on_batch(good)                      # raises -> no commit below
+        if safe is None:
+            safe = {}
+            for m in good:
+                safe[(m.topic(), m.partition())] = max(safe.get((m.topic(), m.partition()), 0),
+                                                       m.offset() + 1)
+        tps = [TopicPartition(t, p, o) for (t, p), o in safe.items()]
+        if commit_offsets is not None:
+            commit_offsets(tps)
+        else:
+            consumer.commit(offsets=tps, asynchronous=False)
+        handled += len(good)
+    return handled

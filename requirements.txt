@@ -2,8 +2,10 @@ confluent-kafka
 python-dotenv
 websockets
 psycopg[binary]
+psycopg-pool
 fastapi
 uvicorn[standard]
+httpx
 pytest
 pyyaml
 pydantic

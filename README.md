@@ -114,17 +114,43 @@ Wait for `healthy`, then run the create and verify commands above again.
 - **PostgreSQL authentication errors:** the password in `.env` must match the one the database volume was created with. For a fresh start use `docker compose down -v`.
 - **`ModuleNotFoundError` when running a script:** run scripts from the project root as `python scripts/<name>.py` with the virtual environment active.
 
+## Run the whole pipeline
+
+```powershell
+python scripts/run_pipeline.py          # producer, metrics, alerts, 3 sinks and the API; Ctrl+C stops all
+```
+
+Open http://127.0.0.1:8000 for the dashboard (market cards, candles, metrics, alerts, trade explorer, pipeline health). API docs are at http://127.0.0.1:8000/docs.
+
+No Kafka or Binance needed to look at the front end:
+
+```powershell
+python scripts/migrate.py
+python scripts/seed_demo_data.py --clear
+$env:KAFKA_FEED = "0"; python scripts/run_api.py
+```
+
+Each service can also run on its own: `run_producer.py`, `run_metrics.py`, `run_alerts.py`, `run_sink.py trades|metrics|alerts`, `run_api.py`.
+
+## Tools
+
+| Script | Purpose |
+|---|---|
+| `lag_report.py [--watch 5]` | Consumer lag per group and partition |
+| `replay_offsets.py` | Move a stopped group back to re-read data (dry run by default) |
+| `dlq_report.py` | What failed, where and why, from the dead-letter queue |
+| `monitor.py` | Throughput, lag and query timings in the terminal |
+| `chaos_test.py broker\|consumer\|replay` | Failure drills with PASS/FAIL |
+| `verify_offset_commits.py` | Proves commit-after-processing vs commit-before-processing |
+| `diagnostic_consumer.py`, `verify_ordering.py`, `consumer_group_demo.py` | Learning and verification tools |
+
+## Testing
+
+`python -m pytest -q` runs every test. The database tests use the real PostgreSQL from `docker compose` and skip themselves if it is not running. Kafka is faked in unit tests; the full checklist for testing against the real cluster is in [docs/TESTING.md](docs/TESTING.md). How the pieces fit together is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and a short demo script is in [docs/DEMO.md](docs/DEMO.md).
+
 ## Project status
 
-| Area | Status |
-|---|---|
-| Docker infrastructure (3 Kafka brokers, Kafka UI, PostgreSQL) | Done |
-| Kafka topics, partitions, replication (CRYPTO-14) | Done |
-| PostgreSQL schema and connectivity (CRYPTO-15) | Done |
-| Producer durability (CRYPTO-17) | Done |
-| Environment settings and documentation (CRYPTO-16) | In progress |
-| Binance ingestion, consumers, metrics, alerts, sinks, API | Planned |
-| Dashboard, CI/CD, hardening | Planned (phase 2) |
+Code for every ticket is written. Tickets are closed in Jira only after the checks in `docs/TESTING.md` pass against the real Kafka cluster.
 
 ## Repository layout
 
@@ -132,8 +158,12 @@ Wait for `healthy`, then run the create and verify commands above again.
 docker-compose.yml     Kafka cluster, Kafka UI, PostgreSQL
 .env.example           Settings template (copy to .env)
 requirements.txt       Python dependencies
-sql/init_db.sql        PostgreSQL schema
-scripts/               Setup and verification scripts
-src/cryptopulse/       Application code
+sql/                   Schema (init_db.sql) and numbered migrations
+scripts/               Services (run_*), tools and verification scripts
+src/cryptopulse/       Application code (parsers, routing, windows, alerts, sinks, api/)
+dashboard/             Static dashboard served by the API
+tests/                 Unit and integration tests
+docs/                  Architecture, testing checklist, demo script
 articles/              Write-ups for each step
+.github/workflows/     CI
 ```
